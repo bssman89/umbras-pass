@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import type express from 'express';
 import {
   applyMultiplayerCors,
+  describeRemoteNetworkError,
   getClientSocketIp,
   isLoopbackHostCaller,
   isPrivateOrLanCaller,
@@ -12,6 +14,7 @@ import {
   isSafeCardOrPlaymatImageUrl,
   requireLocalhostOnly,
   sanitizeRemoteMessage,
+  validateRemoteMultiplayerTarget,
 } from './networkSecurity.ts';
 import type {
   MultiplayerActionLogEntry,
@@ -1725,12 +1728,25 @@ export function registerMultiplayerRoutes(app: express.Express): void {
 
       if (typeof externalHost === 'string' && externalHost.trim()) {
         let parsedHost = externalHost.trim();
+        let probePort = port;
+        let probeProtocol: 'http:' | 'https:' = 'http:';
         try {
           if (parsedHost.startsWith('http://') || parsedHost.startsWith('https://')) {
             const urlObj = new URL(parsedHost);
             parsedHost = urlObj.hostname;
+            probeProtocol = urlObj.protocol === 'https:' ? 'https:' : 'http:';
+            probePort = urlObj.port
+              ? Number(urlObj.port)
+              : probeProtocol === 'https:'
+              ? 443
+              : port;
           } else if (parsedHost.includes(':')) {
-            parsedHost = parsedHost.split(':')[0].trim();
+            const [h, p] = parsedHost.split(':');
+            parsedHost = h.trim();
+            const parsedNum = Number(p);
+            if (Number.isInteger(parsedNum) && parsedNum > 0 && parsedNum <= 65535) {
+              probePort = parsedNum;
+            }
           }
         } catch {
           // Keep raw host string
@@ -1743,19 +1759,49 @@ export function registerMultiplayerRoutes(app: express.Express): void {
           return;
         }
 
-        externalPortReachable = await probeTcpEndpoint(parsedHost, port, 2400);
+        externalPortReachable = await probeTcpEndpoint(parsedHost, probePort, 2400);
         if (externalPortReachable) {
-          externalHttpHealthOk = await probeHttpHealthEndpoint(parsedHost, port, 2200);
+          if (probeProtocol === 'https:') {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 3000);
+            try {
+              const healthRes = await fetch(
+                `https://${parsedHost}${probePort !== 443 ? `:${probePort}` : ''}/api/health`,
+                {
+                  method: 'GET',
+                  redirect: 'manual',
+                  headers: {
+                    Accept: 'application/json',
+                    'bypass-tunnel-reminder': 'true',
+                  },
+                  signal: controller.signal,
+                }
+              );
+              const txt = await healthRes.text();
+              externalHttpHealthOk = healthRes.ok && txt.includes('"ok":true');
+            } catch {
+              externalHttpHealthOk = false;
+            } finally {
+              clearTimeout(timer);
+            }
+          } else {
+            externalHttpHealthOk = await probeHttpHealthEndpoint(parsedHost, probePort, 2200);
+          }
         } else {
           externalHttpHealthOk = false;
         }
 
+        const displayUrl =
+          probeProtocol === 'https:'
+            ? `https://${parsedHost}${probePort !== 443 ? `:${probePort}` : ''}`
+            : `http://${parsedHost}:${probePort}`;
+
         if (externalPortReachable && externalHttpHealthOk) {
-          externalCheckDetail = `Verified: TCP port ${port} and HTTP multiplayer endpoint on http://${parsedHost}:${port} are reachable!`;
+          externalCheckDetail = `Verified: TCP port ${probePort} and multiplayer endpoint on ${displayUrl} are reachable!`;
         } else if (externalPortReachable) {
-          externalCheckDetail = `TCP port ${port} connected on ${parsedHost}, but the health endpoint timed out. Check if another application is using port ${port}.`;
+          externalCheckDetail = `TCP port ${probePort} connected on ${parsedHost}, but the Umbras Pass health endpoint did not reply. Check if another application is using port ${probePort} or if a tunnel warning screen is active.`;
         } else {
-          externalCheckDetail = `Self-probe to ${parsedHost}:${port} timed out. Check router port forwarding (TCP ${port} -> ${lanInterfaces[0]?.address || 'Host IP'}:${port}) and Windows Firewall — or note that some home routers block Hairpin NAT self-tests even when outside friends can connect cleanly.`;
+          externalCheckDetail = `Self-probe to ${parsedHost}:${probePort} timed out. Check router port forwarding (TCP ${port} -> ${lanInterfaces[0]?.address || 'Host IP'}:${port}) and Windows Firewall — or note that some home routers block Hairpin NAT self-tests even when outside friends can connect cleanly.`;
         }
       }
 
@@ -1776,6 +1822,292 @@ export function registerMultiplayerRoutes(app: express.Express): void {
         ),
       });
     }
+  });
+
+  // 2b. Remote Host Connection Tester (Localhost Only — diagnoses exact TCP/HTTP failure instead of generic "Failed to fetch")
+  app.post('/api/multiplayer/test-host', requireLocalhostOnly, async (req, res) => {
+    const { targetBaseUrl } = (req.body || {}) as { targetBaseUrl?: string };
+    const allowPrivateLan = !process.env.K_SERVICE;
+    let validated;
+    try {
+      validated = await validateRemoteMultiplayerTarget(
+        typeof targetBaseUrl === 'string' ? targetBaseUrl : '',
+        '/api/health',
+        { allowPrivateLan }
+      );
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        tcpReachable: false,
+        httpHealthOk: false,
+        errorCode: 'INVALID_HOST_URL',
+        detail: err instanceof Error ? err.message : 'Invalid host URL.',
+      });
+      return;
+    }
+
+    const startedAt = Date.now();
+    const tcpReachable = await probeTcpEndpoint(validated.hostname, validated.port, 4000);
+    if (!tcpReachable) {
+      res.json({
+        ok: false,
+        tcpReachable: false,
+        httpHealthOk: false,
+        targetOrigin: validated.origin,
+        latencyMs: Date.now() - startedAt,
+        errorCode: 'TCP_UNREACHABLE',
+        detail: `Could not open a TCP connection to ${validated.hostname}:${validated.port}. Most common causes: (1) Host Windows Defender Firewall is blocking inbound TCP port ${validated.port}, (2) Router Port Forwarding rule isn't active or points to the wrong local IP, (3) ISP uses CGNAT (use a free Cloudflare Tunnel instead), or (4) You are on the same home Wi-Fi as the host — try their LAN IP (192.168.x.x:${validated.port}) instead of Public IPv4.`,
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const upstream = await fetch(validated.targetUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: 'application/json',
+          'bypass-tunnel-reminder': 'true',
+        },
+        signal: controller.signal,
+      });
+      const text = await upstream.text();
+      const latencyMs = Date.now() - startedAt;
+      const isHealthOk = upstream.ok && text.includes('"ok":true');
+
+      if (isHealthOk) {
+        res.json({
+          ok: true,
+          tcpReachable: true,
+          httpHealthOk: true,
+          targetOrigin: validated.origin,
+          latencyMs,
+          detail: `Connected to Umbras Pass host at ${validated.origin} (${latencyMs} ms). Ready to check Room Code and join!`,
+        });
+        return;
+      }
+
+      res.json({
+        ok: false,
+        tcpReachable: true,
+        httpHealthOk: false,
+        targetOrigin: validated.origin,
+        latencyMs,
+        errorCode: `HTTP_${upstream.status}`,
+        detail: `TCP port ${validated.port} on ${validated.hostname} responded with HTTP ${upstream.status}, but did not return Umbras Pass health JSON. Verify the host is running Umbras Pass on port ${validated.port} (and not another app or tunnel splash page).`,
+      });
+    } catch (err) {
+      const diag = describeRemoteNetworkError(err, validated.origin);
+      res.json({
+        ok: false,
+        tcpReachable: true,
+        httpHealthOk: false,
+        targetOrigin: validated.origin,
+        latencyMs: Date.now() - startedAt,
+        errorCode: diag.code,
+        detail: diag.message,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // 2c. Localhost-Only Remote Multiplayer API Proxy (Eliminates browser CORS, PNA, Mixed Content & opaque "Failed to fetch" errors)
+  app.post('/api/multiplayer/remote-proxy', requireLocalhostOnly, async (req, res) => {
+    const {
+      targetBaseUrl,
+      path: targetPath,
+      method = 'GET',
+      body,
+    } = (req.body || {}) as {
+      targetBaseUrl?: string;
+      path?: string;
+      method?: string;
+      body?: unknown;
+    };
+
+    const upperMethod = String(method || 'GET').trim().toUpperCase();
+    if (upperMethod !== 'GET' && upperMethod !== 'POST') {
+      res.status(400).json({ error: 'Only GET and POST multiplayer requests can be proxied.' });
+      return;
+    }
+
+    const allowPrivateLan = !process.env.K_SERVICE;
+    let validated;
+    try {
+      validated = await validateRemoteMultiplayerTarget(
+        typeof targetBaseUrl === 'string' ? targetBaseUrl : '',
+        typeof targetPath === 'string' ? targetPath : '',
+        { allowPrivateLan }
+      );
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid remote host target.',
+      });
+      return;
+    }
+
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'bypass-tunnel-reminder': 'true',
+    };
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      headers.Authorization = authHeader;
+    }
+
+    let payloadStr: string | undefined;
+    if (upperMethod === 'POST') {
+      headers['Content-Type'] = 'application/json';
+      payloadStr = JSON.stringify(body === undefined ? {} : body);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8500);
+    try {
+      const upstream = await fetch(validated.targetUrl, {
+        method: upperMethod,
+        headers,
+        body: payloadStr,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      if (upstream.status >= 300 && upstream.status < 400) {
+        res.status(502).json({
+          error: `Host ${validated.origin} returned an unexpected HTTP ${upstream.status} redirect. Check that you entered the exact http:// or https:// host URL.`,
+        });
+        return;
+      }
+
+      const rawText = await upstream.text();
+      if (rawText.length > 4 * 1024 * 1024) {
+        res.status(502).json({ error: 'Remote host response exceeded maximum allowed size.' });
+        return;
+      }
+
+      let parsedJson: unknown = null;
+      try {
+        parsedJson = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        res.status(502).json({
+          error: `Host ${validated.origin} responded with non-JSON data (HTTP ${upstream.status}). Make sure the host is running Umbras Pass on that port and not a router login page or tunnel warning.`,
+        });
+        return;
+      }
+
+      res.status(upstream.status).json(parsedJson);
+    } catch (err) {
+      const diag = describeRemoteNetworkError(err, validated.origin);
+      res.status(502).json({
+        error: diag.message,
+        code: diag.code,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // 2d. Localhost-Only Remote SSE Event Relay (Keeps live multiplayer updates same-origin for the local client)
+  app.get('/api/multiplayer/remote-events', requireLocalhostOnly, async (req, res) => {
+    const rawTargetBase = typeof req.query.targetBaseUrl === 'string' ? req.query.targetBaseUrl : '';
+    const rawRoomCode = typeof req.query.roomCode === 'string' ? req.query.roomCode.trim().toUpperCase() : '';
+    const rawTicket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+
+    if (!/^UP-[A-Z0-9]{4}$/.test(rawRoomCode) || !/^[A-Za-z0-9_-]{16,128}$/.test(rawTicket)) {
+      res.status(400).json({ error: 'Invalid room code or SSE ticket.' });
+      return;
+    }
+
+    const allowPrivateLan = !process.env.K_SERVICE;
+    const ssePath = `/api/multiplayer/rooms/${rawRoomCode}/events?ticket=${rawTicket}`;
+    let validated;
+    try {
+      validated = await validateRemoteMultiplayerTarget(rawTargetBase, ssePath, {
+        allowPrivateLan,
+        allowSsePath: true,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid remote SSE target.',
+      });
+      return;
+    }
+
+    const transport = validated.protocol === 'https:' ? https : http;
+    let closed = false;
+
+    const upstreamReq = transport.request(
+      validated.targetUrl,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          'bypass-tunnel-reminder': 'true',
+        },
+        timeout: 10000,
+      },
+      (upstreamRes) => {
+        if (closed) {
+          upstreamRes.destroy();
+          return;
+        }
+        if (upstreamRes.statusCode !== 200) {
+          res.status(upstreamRes.statusCode || 502).end();
+          upstreamRes.resume();
+          return;
+        }
+
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders?.();
+
+        upstreamRes.on('data', (chunk) => {
+          if (!closed && !res.writableEnded) {
+            res.write(chunk);
+          }
+        });
+        upstreamRes.on('end', () => {
+          if (!closed && !res.writableEnded) {
+            res.end();
+          }
+        });
+        upstreamRes.on('error', () => {
+          if (!closed && !res.writableEnded) {
+            res.end();
+          }
+        });
+      }
+    );
+
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy();
+      if (!closed && !res.headersSent) {
+        res.status(504).end();
+      } else if (!closed && !res.writableEnded) {
+        res.end();
+      }
+    });
+
+    upstreamReq.on('error', () => {
+      if (!closed && !res.headersSent) {
+        res.status(502).end();
+      } else if (!closed && !res.writableEnded) {
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      closed = true;
+      upstreamReq.destroy();
+    });
+
+    upstreamReq.end();
   });
 
   // 3. List Active LAN Rooms (Hidden from remote/WAN callers and never lists Self-Hosted Online rooms)
@@ -2148,6 +2480,15 @@ export function registerMultiplayerRoutes(app: express.Express): void {
       status: joinReq.status,
       roomName: room.roomName,
       roomCode: room.roomCode,
+      ...(joinReq.status === 'approved' &&
+      typeof joinReq.assignedSeatIndex === 'number' &&
+      joinReq.seatToken
+        ? {
+            seatIndex: joinReq.assignedSeatIndex,
+            sessionToken: joinReq.seatToken,
+            room: buildClientViewForCaller(room, joinReq.assignedSeatIndex, false),
+          }
+        : {}),
     });
   });
 

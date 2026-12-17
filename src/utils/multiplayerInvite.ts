@@ -5,14 +5,31 @@ export interface ParsedMultiplayerJoinInput {
 
 const ROOM_CODE_REGEX = /^(UP-[A-Z0-9]{4}(?:-S[1-4])?)$/i;
 
+const IPV4_HOST_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+export function isLikelyHttpsTunnelHost(hostnameOrHost: string): boolean {
+  const lower = hostnameOrHost.trim().toLowerCase().split(':')[0];
+  return (
+    lower.endsWith('.trycloudflare.com') ||
+    lower.endsWith('.loca.lt') ||
+    lower.endsWith('.ngrok-free.app') ||
+    lower.endsWith('.ngrok.io') ||
+    lower.endsWith('.ts.net') ||
+    lower.endsWith('.run.app')
+  );
+}
+
 export function normalizeMultiplayerHostUrl(rawUrl?: string): string {
-  const trimmed = (rawUrl || '').trim();
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
   try {
-    const withProtocol =
-      trimmed.startsWith('http://') || trimmed.startsWith('https://')
-        ? trimmed
-        : `http://${trimmed}`;
+    const hasProtocol =
+      trimmed.startsWith('http://') || trimmed.startsWith('https://');
+    const withProtocol = hasProtocol
+      ? trimmed
+      : isLikelyHttpsTunnelHost(trimmed)
+      ? `https://${trimmed}`
+      : `http://${trimmed}`;
     const parsed = new URL(withProtocol);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error('Only HTTP or HTTPS host endpoints are allowed.');
@@ -20,11 +37,31 @@ export function normalizeMultiplayerHostUrl(rawUrl?: string): string {
     if (parsed.username || parsed.password) {
       throw new Error('Credentials are not allowed in host URLs.');
     }
+    // If user typed a raw IPv4 address over HTTP without specifying a port (e.g. "73.55.122.144" or "http://73.55.122.144"),
+    // default to Umbras Pass's multiplayer port 3000 instead of HTTP port 80.
+    if (
+      parsed.protocol === 'http:' &&
+      !parsed.port &&
+      IPV4_HOST_REGEX.test(parsed.hostname)
+    ) {
+      parsed.port = '3000';
+    }
     return parsed.origin;
   } catch {
     throw new Error(
       'Invalid host server URL. Example: http://203.0.113.45:3000 or http://192.168.1.42:3000'
     );
+  }
+}
+
+export function isSameOriginAsWindow(targetHostUrl?: string): boolean {
+  const trimmed = (targetHostUrl || '').trim();
+  if (!trimmed) return true;
+  if (typeof window === 'undefined') return false;
+  try {
+    return normalizeMultiplayerHostUrl(trimmed) === window.location.origin;
+  } catch {
+    return false;
   }
 }
 
@@ -39,7 +76,7 @@ export function extractRoomCodeToken(raw: string): string {
 /**
  * Supports three ergonomic guest join inputs:
  * 1) Standard Room Code ("UP-ABCD" or "UP-ABCD-S2") + separate Host URL
- * 2) Portable Room Connect Code ("UP-ABCD@203.0.113.45:3000" or "UP-ABCD@myhost.ddns.net:3000")
+ * 2) Portable Room Connect Code ("UP-ABCD@203.0.113.45:3000" or "UP-ABCD@https://my-tunnel.trycloudflare.com")
  * 3) Direct Share Link ("http://203.0.113.45:3000/?join=UP-ABCD")
  */
 export function parseMultiplayerJoinInput(
@@ -66,7 +103,7 @@ export function parseMultiplayerJoinInput(
         const code = extractRoomCodeToken(joinParam || trimmedRoom);
         const origin = hostParam
           ? normalizeMultiplayerHostUrl(hostParam)
-          : parsed.origin;
+          : normalizeMultiplayerHostUrl(parsed.origin);
         return {
           roomCode: code,
           hostBaseUrl: origin,
@@ -77,7 +114,7 @@ export function parseMultiplayerJoinInput(
     }
   }
 
-  // Case B: Portable Room Connect Code ("UP-ABCD@203.0.113.45:3000")
+  // Case B: Portable Room Connect Code ("UP-ABCD@203.0.113.45:3000" or "UP-ABCD@https://xxx.trycloudflare.com")
   const atIndex = trimmedRoom.indexOf('@');
   if (atIndex > 0) {
     const leftPart = trimmedRoom.slice(0, atIndex).trim();
@@ -85,11 +122,12 @@ export function parseMultiplayerJoinInput(
     const code = extractRoomCodeToken(leftPart);
     let resolvedHost = '';
     if (rightPart) {
-      const hasExplicitPort =
+      const hasExplicitProtoOrPort =
         rightPart.includes(':') ||
         rightPart.startsWith('http://') ||
-        rightPart.startsWith('https://');
-      const hostWithPort = hasExplicitPort ? rightPart : `${rightPart}:3000`;
+        rightPart.startsWith('https://') ||
+        isLikelyHttpsTunnelHost(rightPart);
+      const hostWithPort = hasExplicitProtoOrPort ? rightPart : `${rightPart}:3000`;
       resolvedHost = normalizeMultiplayerHostUrl(hostWithPort);
     }
     return {
@@ -114,6 +152,9 @@ export function formatPortableConnectCode(
   try {
     const normalized = normalizeMultiplayerHostUrl(endpointUrl);
     const parsed = new URL(normalized);
+    if (parsed.protocol === 'https:') {
+      return `${cleanCode}@${parsed.origin}`;
+    }
     return `${cleanCode}@${parsed.host}`;
   } catch {
     return cleanCode;

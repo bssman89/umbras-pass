@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import net from 'node:net';
 import type express from 'express';
 
@@ -134,6 +135,8 @@ export function applyMultiplayerCors(
   res: express.Response
 ): boolean {
   const rawOrigin = req.headers.origin;
+  const varyHeaders: string[] = [];
+
   if (typeof rawOrigin === 'string' && rawOrigin.trim()) {
     try {
       const parsed = new URL(rawOrigin.trim());
@@ -143,15 +146,28 @@ export function applyMultiplayerCors(
         !parsed.password
       ) {
         res.setHeader('Access-Control-Allow-Origin', parsed.origin);
-        res.setHeader('Vary', 'Origin');
+        varyHeaders.push('Origin');
       }
     } catch {
       // Ignore malformed Origin headers
     }
   }
 
+  // Chromium / Electron Private Network Access (PNA) preflight support
+  if (req.headers['access-control-request-private-network'] === 'true') {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    varyHeaders.push('Access-Control-Request-Private-Network');
+  }
+
+  if (varyHeaders.length > 0) {
+    res.setHeader('Vary', varyHeaders.join(', '));
+  }
+
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, bypass-tunnel-reminder'
+  );
   res.setHeader('Access-Control-Max-Age', '600');
 
   if (req.method === 'OPTIONS') {
@@ -195,4 +211,202 @@ export function isSafeCardOrPlaymatImageUrl(rawUrl: unknown): rawUrl is string {
   return /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(
     trimmed
   );
+}
+
+const ALLOWED_REMOTE_MP_PATH_REGEX =
+  /^(?:\/api\/health|\/api\/multiplayer\/lan-rooms|\/api\/multiplayer\/rooms\/UP-[A-Z0-9]{4}(?:-S[1-4])?\/(?:lookup|join-request|join-status|approve-request|configure-seat|lobby-settings|ready|seat-life|start|state|sse-ticket|chat|action))$/;
+
+const ALLOWED_REMOTE_SSE_PATH_REGEX =
+  /^\/api\/multiplayer\/rooms\/UP-[A-Z0-9]{4}\/events\?ticket=[A-Za-z0-9_-]{16,128}$/;
+
+function isBlockedMetadataOrLinkLocalHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!lower) return true;
+  if (
+    lower === '169.254.169.254' ||
+    lower.startsWith('169.254.') ||
+    lower === 'metadata.google.internal' ||
+    lower === 'metadata.goog' ||
+    lower.endsWith('.internal') ||
+    lower === '0.0.0.0' ||
+    lower === '::' ||
+    lower.startsWith('fe80:')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface ValidatedRemoteTarget {
+  origin: string;
+  protocol: 'http:' | 'https:';
+  hostname: string;
+  port: number;
+  targetUrl: string;
+}
+
+/**
+ * Strictly validates a user-supplied remote Umbras Pass host URL + multiplayer API path
+ * for the localhost-only remote proxy / SSE relay.
+ * - Enforces http/https only, no embedded credentials, strict path allowlist.
+ * - Always blocks cloud metadata & link-local addresses.
+ * - In managed cloud environments (allowPrivateLan === false), also resolves DNS and
+ *   blocks all loopback, private, and reserved IP ranges to prevent SSRF.
+ */
+export async function validateRemoteMultiplayerTarget(
+  rawBaseUrl: string,
+  rawPath: string,
+  options: { allowPrivateLan: boolean; allowSsePath?: boolean }
+): Promise<ValidatedRemoteTarget> {
+  const trimmedBase = (rawBaseUrl || '').trim().replace(/\/+$/, '');
+  const trimmedPath = (rawPath || '').trim();
+
+  if (!trimmedBase) {
+    throw new Error('Host URL is required.');
+  }
+  if (!trimmedPath || trimmedPath.includes('..') || trimmedPath.includes('\\')) {
+    throw new Error('Invalid multiplayer endpoint path.');
+  }
+
+  const pathValid = options.allowSsePath
+    ? ALLOWED_REMOTE_SSE_PATH_REGEX.test(trimmedPath)
+    : ALLOWED_REMOTE_MP_PATH_REGEX.test(trimmedPath);
+  if (!pathValid) {
+    throw new Error('Requested path is not an allowed multiplayer endpoint.');
+  }
+
+  let parsed: URL;
+  try {
+    const withProto =
+      trimmedBase.startsWith('http://') || trimmedBase.startsWith('https://')
+        ? trimmedBase
+        : `http://${trimmedBase}`;
+    parsed = new URL(withProto);
+  } catch {
+    throw new Error(
+      'Invalid host URL. Use http://<host-ip>:3000 or an https:// tunnel URL.'
+    );
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http:// and https:// host URLs are supported.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Credentials are not allowed in host URLs.');
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (isBlockedMetadataOrLinkLocalHost(hostname)) {
+    throw new Error('Target host address is restricted.');
+  }
+
+  const port = parsed.port
+    ? Number(parsed.port)
+    : parsed.protocol === 'https:'
+    ? 443
+    : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Target host port is invalid.');
+  }
+
+  if (!options.allowPrivateLan) {
+    if (
+      hostname === 'localhost' ||
+      hostname.endsWith('.local') ||
+      isPrivateOrLanRemoteAddress(hostname)
+    ) {
+      throw new Error(
+        'Cannot reach private/LAN addresses from a cloud browser session. Run Umbras Pass locally on your PC to join a LAN host.'
+      );
+    }
+
+    // Resolve DNS and verify all resolved IPs are public (blocks DNS rebinding to private/metadata IPs)
+    if (!net.isIP(hostname)) {
+      let records: Array<{ address: string }>;
+      try {
+        records = await dns.promises.lookup(hostname, { all: true });
+      } catch {
+        throw new Error(`Could not resolve hostname "${hostname}". Check the spelling or DNS.`);
+      }
+      if (!records.length) {
+        throw new Error(`No DNS records found for "${hostname}".`);
+      }
+      for (const rec of records) {
+        if (
+          isBlockedMetadataOrLinkLocalHost(rec.address) ||
+          isPrivateOrLanRemoteAddress(rec.address)
+        ) {
+          throw new Error('Target hostname resolved to a restricted internal address.');
+        }
+      }
+    }
+  }
+
+  return {
+    origin: parsed.origin,
+    protocol: parsed.protocol,
+    hostname,
+    port,
+    targetUrl: `${parsed.origin}${trimmedPath}`,
+  };
+}
+
+export function describeRemoteNetworkError(
+  err: unknown,
+  hostDisplay: string
+): { code: string; message: string } {
+  const errObj = err as {
+    name?: string;
+    message?: string;
+    code?: string;
+    cause?: { code?: string; message?: string };
+  };
+  const code = String(
+    errObj?.cause?.code || errObj?.code || errObj?.name || 'NETWORK_ERROR'
+  );
+
+  if (code === 'AbortError' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+    return {
+      code,
+      message: `Connection timed out reaching ${hostDisplay}. Check: (1) Host Windows Defender Firewall allows inbound TCP port 3000, (2) Router forwards external TCP 3000 -> host PC LAN IP:3000, (3) If on the same Wi-Fi as the host, use their LAN IP (192.168.x.x:3000) instead of Public IPv4 (Hairpin NAT), or (4) Use a zero-port-forwarding Cloudflare Tunnel.`,
+    };
+  }
+  if (code === 'ECONNREFUSED') {
+    return {
+      code,
+      message: `Connection refused by ${hostDisplay}. Make sure the host has Umbras Pass open and listening on that port, and that the router forwards to the host PC's current LAN IP.`,
+    };
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return {
+      code,
+      message: `Could not resolve host address ${hostDisplay}. Double-check the IP address, DDNS hostname, or tunnel URL.`,
+    };
+  }
+  if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH') {
+    return {
+      code,
+      message: `Host ${hostDisplay} is unreachable from this network. Verify your internet/Wi-Fi connection and host IP address.`,
+    };
+  }
+  if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET') {
+    return {
+      code,
+      message: `Connection to ${hostDisplay} was reset before a response arrived. Verify the host is using http:// (not https://) for direct IPv4 port 3000, or check host firewall/router rules.`,
+    };
+  }
+  if (code.startsWith('ERR_TLS') || code.startsWith('CERT_') || code === 'DEPTH_ZERO_SELF_SIGNED_CERT') {
+    return {
+      code,
+      message: `TLS/HTTPS handshake failed for ${hostDisplay}. For a direct IPv4 address on port 3000, use http:// instead of https://.`,
+    };
+  }
+
+  return {
+    code,
+    message: sanitizeRemoteMessage(
+      errObj?.cause?.message || errObj?.message,
+      `Could not connect to host ${hostDisplay}. Verify the host is running and port 3000 is open.`
+    ),
+  };
 }

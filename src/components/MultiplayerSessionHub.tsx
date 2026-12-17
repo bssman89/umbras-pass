@@ -64,10 +64,12 @@ import {
   startMultiplayerMatch,
   submitGuestJoinRequest,
   subscribeToMultiplayerRoomEvents,
+  testRemoteHostConnection,
   updateLobbySeatLife,
   updateMultiplayerLobbySettings,
   updateSeatReadyOrDeck,
   type DiscoveredLanRoomSummary,
+  type RemoteHostTestResult,
 } from '../utils/multiplayerClient';
 import {
   buildDirectInviteUrl,
@@ -246,6 +248,9 @@ export const MultiplayerSessionHub: React.FC<MultiplayerSessionHubProps> = ({
     connectionMode: MultiplayerConnectionMode;
   } | null>(null);
   const [lookingUpRoom, setLookingUpRoom] = useState(false);
+  const [testingJoinHost, setTestingJoinHost] = useState(false);
+  const [joinHostTestResult, setJoinHostTestResult] =
+    useState<RemoteHostTestResult | null>(null);
   const [discoveredRooms, setDiscoveredRooms] = useState<DiscoveredLanRoomSummary[]>([]);
   const [loadingDiscovered, setLoadingDiscovered] = useState(false);
   const [pendingRequestId, setPendingRequestId] = useState<string | null>(null);
@@ -634,6 +639,33 @@ export const MultiplayerSessionHub: React.FC<MultiplayerSessionHubProps> = ({
     }
   };
 
+  const handleTestJoinHost = async () => {
+    setErrorMsg(null);
+    setJoinHostTestResult(null);
+    setTestingJoinHost(true);
+    try {
+      const parsed = parseMultiplayerJoinInput(joinRoomCode, joinHostUrl);
+      const targetUrl = parsed.hostBaseUrl || joinHostUrl.trim();
+      if (parsed.hostBaseUrl && parsed.hostBaseUrl !== joinHostUrl) {
+        setJoinHostUrl(parsed.hostBaseUrl);
+      }
+      const res = await testRemoteHostConnection(targetUrl);
+      setJoinHostTestResult(res);
+    } catch (err) {
+      setJoinHostTestResult({
+        ok: false,
+        tcpReachable: false,
+        httpHealthOk: false,
+        detail:
+          err instanceof Error
+            ? err.message
+            : 'Unable to test host connection.',
+      });
+    } finally {
+      setTestingJoinHost(false);
+    }
+  };
+
   const handleLookupRoomCode = async () => {
     setErrorMsg(null);
     setLookupResult(null);
@@ -645,12 +677,6 @@ export const MultiplayerSessionHub: React.FC<MultiplayerSessionHubProps> = ({
       }
       if (parsed.roomCode && parsed.roomCode !== joinRoomCode) {
         setJoinRoomCode(parsed.roomCode);
-      }
-      if (isHttpsToHttpMixedContent(parsed.hostBaseUrl)) {
-        setErrorMsg(
-          'Your browser is on HTTPS and blocks background HTTP connections to a host public IPv4. Use the Open Direct Host Session button below.'
-        );
-        return;
       }
       const res = await lookupRoomOnHost({
         baseUrl: parsed.hostBaseUrl,
@@ -681,12 +707,6 @@ export const MultiplayerSessionHub: React.FC<MultiplayerSessionHubProps> = ({
       }
       if (parsed.roomCode && parsed.roomCode !== joinRoomCode) {
         setJoinRoomCode(parsed.roomCode);
-      }
-      if (isHttpsToHttpMixedContent(parsed.hostBaseUrl)) {
-        setErrorMsg(
-          'Browsers block HTTPS -> HTTP background requests. Click "Open Direct Host Session" below to connect cleanly on the host public IPv4.'
-        );
-        return;
       }
 
       const res = await submitGuestJoinRequest({
@@ -1618,19 +1638,30 @@ export const MultiplayerSessionHub: React.FC<MultiplayerSessionHubProps> = ({
                           htmlFor="mp-join-host-url"
                           className="block text-xs font-semibold text-zinc-700 mb-1.5"
                         >
-                          Host Public IPv4 / LAN URL
+                          Host Public IPv4 / LAN / Tunnel URL
                         </label>
-                        <input
-                          id="mp-join-host-url"
-                          type="text"
-                          value={joinHostUrl}
-                          onChange={(e) => {
-                            setJoinHostUrl(e.target.value);
-                            setLookupResult(null);
-                          }}
-                          placeholder="http://203.0.113.45:3000 (blank if opened directly)"
-                          className="w-full min-h-[42px] rounded-lg border border-zinc-300 bg-white px-3.5 py-2 font-mono text-sm text-zinc-900 focus:border-sky-600 focus:outline-none"
-                        />
+                        <div className="flex items-center gap-2">
+                          <input
+                            id="mp-join-host-url"
+                            type="text"
+                            value={joinHostUrl}
+                            onChange={(e) => {
+                              setJoinHostUrl(e.target.value);
+                              setLookupResult(null);
+                              setJoinHostTestResult(null);
+                            }}
+                            placeholder="http://203.0.113.45:3000 or https://...trycloudflare.com"
+                            className="w-full min-h-[42px] rounded-lg border border-zinc-300 bg-white px-3.5 py-2 font-mono text-sm text-zinc-900 focus:border-sky-600 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleTestJoinHost()}
+                            disabled={testingJoinHost}
+                            className="min-h-[42px] rounded-lg border border-zinc-300 bg-zinc-50 px-3.5 py-2 text-sm font-semibold text-zinc-800 hover:bg-zinc-100 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            {testingJoinHost ? 'Testing...' : 'Test'}
+                          </button>
+                        </div>
                       </div>
 
                       <div>
@@ -1715,6 +1746,23 @@ export const MultiplayerSessionHub: React.FC<MultiplayerSessionHubProps> = ({
                         />
                       </div>
                     </div>
+
+                    {joinHostTestResult && (
+                      <div
+                        className={`rounded-lg border px-4 py-2.5 text-xs sm:text-sm leading-relaxed ${
+                          joinHostTestResult.ok
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                            : 'border-amber-300 bg-amber-50 text-amber-950'
+                        }`}
+                      >
+                        <div className="font-semibold">
+                          {joinHostTestResult.ok
+                            ? 'Host Reachable'
+                            : 'Host Connection Diagnostic'}
+                        </div>
+                        <p className="mt-0.5 text-xs">{joinHostTestResult.detail}</p>
+                      </div>
+                    )}
 
                     {lookupResult && (
                       <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-950">

@@ -375,6 +375,41 @@ export const NetworkSetupPanel: React.FC<NetworkSetupPanelProps> = ({
         )}
       </div>
 
+      {/* Zero-Port-Forwarding Cloud Tunnel Option */}
+      <div className="rounded-lg border border-sky-200 bg-sky-50/70 p-3.5 space-y-2.5 text-xs sm:text-sm">
+        <div className="flex items-center gap-2 font-bold text-sky-900">
+          <ShieldCheck className="h-4 w-4 text-sky-700 shrink-0" />
+          <span>Want to Play Online Without Port Forwarding?</span>
+        </div>
+        <p className="text-zinc-700 leading-relaxed">
+          If you don&apos;t want to modify your router settings, you can spin up a free secure cloud tunnel instantly. Friends can join your hosted room via a secure <span className="font-mono font-semibold">https://...trycloudflare.com</span> URL with zero router configuration:
+        </p>
+        <div className="space-y-2 pt-1">
+          <div className="flex items-center justify-between gap-2 rounded-md border border-sky-200 bg-white px-3 py-2 text-xs">
+            <span className="font-mono text-zinc-800 truncate">npx localtunnel --port {listeningPort}</span>
+            <button
+              type="button"
+              onClick={() => void handleCopy('tunnel-localtunnel', `npx localtunnel --port ${listeningPort}`)}
+              className="inline-flex min-h-[30px] items-center gap-1 rounded border border-zinc-200 bg-zinc-50 px-2.5 py-1 font-semibold text-zinc-700 hover:bg-zinc-100 cursor-pointer shrink-0"
+            >
+              {copiedKey === 'tunnel-localtunnel' ? <Check className="h-3 w-3 text-emerald-700" /> : <Copy className="h-3 w-3 text-sky-700" />}
+              <span>{copiedKey === 'tunnel-localtunnel' ? 'Copied' : 'Copy'}</span>
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-2 rounded-md border border-sky-200 bg-white px-3 py-2 text-xs">
+            <span className="font-mono text-zinc-800 truncate">npx cloudflared tunnel --url http://localhost:{listeningPort}</span>
+            <button
+              type="button"
+              onClick={() => void handleCopy('tunnel-cloudflare', `npx cloudflared tunnel --url http://localhost:${listeningPort}`)}
+              className="inline-flex min-h-[30px] items-center gap-1 rounded border border-zinc-200 bg-zinc-50 px-2.5 py-1 font-semibold text-zinc-700 hover:bg-zinc-100 cursor-pointer shrink-0"
+            >
+              {copiedKey === 'tunnel-cloudflare' ? <Check className="h-3 w-3 text-emerald-700" /> : <Copy className="h-3 w-3 text-sky-700" />}
+              <span>{copiedKey === 'tunnel-cloudflare' ? 'Copied' : 'Copy'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* Router Port-Forwarding & Firewall Helper */}
       <div className="rounded-lg border border-zinc-200 bg-white p-3.5 space-y-3 text-xs sm:text-sm">
         <button

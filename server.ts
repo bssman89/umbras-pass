@@ -141,14 +141,39 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
-  app.use(express.json({ limit: '2mb' }));
 
-  app.options('/api/health', (req, res) => {
-    applyMultiplayerCors(req, res);
+  // Apply scoped multiplayer CORS before JSON body parsing so 413/400 errors keep CORS headers
+  app.use(['/api/health', '/api/multiplayer/lan-rooms', '/api/multiplayer/rooms'], (req, res, next) => {
+    if (applyMultiplayerCors(req, res)) return;
+    next();
   });
 
-  app.get('/api/health', (req, res) => {
-    if (applyMultiplayerCors(req, res)) return;
+  app.use(express.json({ limit: '6mb' }));
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      const bodyErr = err as { status?: number; type?: string; message?: string };
+      if (bodyErr && (bodyErr.type === 'entity.too.large' || bodyErr.status === 413)) {
+        res.status(413).json({
+          error:
+            'Request payload is too large (over 6 MB). If you attached large custom card/playmat images, try smaller images or URLs.',
+        });
+        return;
+      }
+      if (bodyErr && (bodyErr.type === 'entity.parse.failed' || bodyErr.status === 400)) {
+        res.status(400).json({ error: 'Malformed JSON request body.' });
+        return;
+      }
+      next(err);
+    }
+  );
+
+  app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
